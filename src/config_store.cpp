@@ -314,6 +314,9 @@ static json PresetToJson(const OilPreset& p)
         {"alphaReflectionPower", p.alphaReflectionPower},
         {"alphaReflectionInfl", p.alphaReflectionInfl},
         {"suppressEmission", p.suppressEmission},
+        {"weaveStrength", p.weaveStrength},
+        {"weaveScale", p.weaveScale},
+        {"tintPreserve", p.tintPreserve},
     };
 }
 
@@ -346,6 +349,9 @@ static OilPreset PresetFromJson(const json& j)
     p.alphaReflectionPower = j.value("alphaReflectionPower", p.alphaReflectionPower);
     p.alphaReflectionInfl  = j.value("alphaReflectionInfl", p.alphaReflectionInfl);
     p.suppressEmission     = j.value("suppressEmission", p.suppressEmission);
+    p.weaveStrength        = j.value("weaveStrength", p.weaveStrength);
+    p.weaveScale           = j.value("weaveScale", p.weaveScale);
+    p.tintPreserve         = j.value("tintPreserve", p.tintPreserve);
     return p;
 }
 

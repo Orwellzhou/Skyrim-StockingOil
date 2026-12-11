@@ -428,6 +428,9 @@ namespace UIMenu
 
                 if (ImGui::CollapsingHeader("底色、法线与防闪烁", ImGuiTreeNodeFlags_DefaultOpen)) {
                     DrawSliderWithReset("黑色底染比例", &activePreset->blackDye, 0.0f, 1.0f, defVal.blackDye, "%.2f", "把丝袜底色染黑（彩色/肉丝请设为 0）");
+                    DrawSliderWithReset("本色增厚比例", &activePreset->tintPreserve, 0.0f, 1.0f, defVal.tintPreserve, "%.2f", "边缘增厚时保留丝袜原本颜色（解决白丝/彩丝边缘发灰发脏）");
+                    DrawSliderWithReset("微编织质感强度", &activePreset->weaveStrength, 0.0f, 1.0f, defVal.weaveStrength, "%.2f", "程序化尼龙经纬微法线与漫反射微凹凸（改善低质感贴图）");
+                    DrawSliderWithReset("编织密度", &activePreset->weaveScale, 40.0f, 600.0f, defVal.weaveScale, "%.0f", "微编织纹理平铺密度（数值越大织纹越细腻）");
                     DrawSliderWithReset("贴图颜色亮度", &activePreset->baseGain, 0.05f, 1.5f, defVal.baseGain, "%.2f", "原贴图颜色的整体明暗倍率");
                     DrawSliderWithReset("法线贴图强度", &activePreset->normalStrength, 0.0f, 1.0f, defVal.normalStrength, "%.2f", "降低法线强度可让丝袜表面更顺滑");
                     DrawSliderWithReset("高光防闪烁强度", &activePreset->specularAA, 0.0f, 2.0f, defVal.specularAA, "%.2f", "抑制远处或斜视角的高光锯齿闪烁");

@@ -565,6 +565,9 @@ namespace SMFBridge
                     }
                     if (s_api.CollapsingHeader(T("sec.detail", "底色、法线与防闪烁", "Albedo, Normal & Specular AA"), 32)) {
                         SMFSlider(T("s.black_dye", "黑色底染比例", "Black Dye"), &activePreset->blackDye, 0.0f, 1.0f, defVal.blackDye);
+                        SMFSlider(T("s.tint_preserve", "本色增厚比例", "Tint-Preserving Edge"), &activePreset->tintPreserve, 0.0f, 1.0f, defVal.tintPreserve);
+                        SMFSlider(T("s.weave_str", "微编织质感强度", "Micro-Weave Strength"), &activePreset->weaveStrength, 0.0f, 1.0f, defVal.weaveStrength);
+                        SMFSlider(T("s.weave_scale", "编织密度", "Micro-Weave Density"), &activePreset->weaveScale, 40.0f, 600.0f, defVal.weaveScale, "%.0f");
                         SMFSlider(T("s.norm_str", "法线贴图强度", "Normal Map Strength"), &activePreset->normalStrength, 0.0f, 1.0f, defVal.normalStrength);
                         SMFSlider(T("s.spec_aa", "高光防闪烁强度", "Specular AA Strength"), &activePreset->specularAA, 0.0f, 2.0f, defVal.specularAA);
                     }

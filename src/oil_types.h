@@ -38,6 +38,11 @@ struct OilPreset
     float alphaReflectionPower = 2.50f;  // 厚薄反射曲线 (0.05 ~ 8)
     float alphaReflectionInfl  = 0.65f;  // 贴图厚薄影响反射 (0 ~ 1)
     float suppressEmission     = 1.00f;  // 压制材质自发光 (0 or 1)
+
+    // 质感增强与浅色适配 (Micro-Weave & Tint-Preserving Beer-Lambert)
+    float weaveStrength        = 0.35f;  // 微编织质感强度 (0 ~ 1)
+    float weaveScale           = 220.0f; // 编织密度 (40 ~ 600)
+    float tintPreserve         = 0.65f;  // 本色增厚比例 (0 ~ 1)
 };
 
 // Matches cbuffer StockingOilCB : register(b13) in StockingOil.hlsli (128 bytes = 8 float4)
@@ -92,6 +97,11 @@ inline OilCBuffer PackOilCBuffer(const OilPreset& p, bool enabled, float highlig
     cb.opacityControl[1] = std::clamp(p.fresnelBaseOpacity, 0.0f, 1.0f);
     cb.opacityControl[2] = std::clamp(highlightAmount, 0.0f, 1.0f);
     cb.opacityControl[3] = timeSec;
+
+    cb.reserved[0] = 0.0f; // filled per-draw with isModelSpaceNormal
+    cb.reserved[1] = std::clamp(p.weaveStrength, 0.0f, 1.0f);
+    cb.reserved[2] = std::clamp(p.weaveScale, 40.0f, 600.0f);
+    cb.reserved[3] = std::clamp(p.tintPreserve, 0.0f, 1.0f);
 
     return cb;
 }

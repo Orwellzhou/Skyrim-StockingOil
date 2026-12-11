@@ -41,7 +41,7 @@ cbuffer StockingOilCB : register(b13)
     float4 OilFabric;          // x=AlphaReflectionPower, y=AlphaReflectionInfluence, z=SpecularAA, w=SuppressEmission
     float4 OilAngleOpacity;    // x=EdgeOpacityStrength, y=EdgeOpacityPower, z=EdgeOpacityMaxPath, w=FrontOpacityScale
     float4 OilOpacityControl;  // x=FresnelOpacity, y=FresnelBaseOpacity, z=HighlightAmount, w=TimeSec
-    float4 OilReserved;        // x=IsModelSpaceNormal (1.0 if MSN)
+    float4 OilReserved;        // x=IsModelSpaceNormal, y=WeaveStrength, z=WeaveScale, w=TintPreserve
 };
 
 struct PS_INPUT
@@ -247,6 +247,34 @@ float4 main(PS_INPUT input) : SV_Target0
     float3 T_rot = SafeNormalize(T0 * c + B0 * s, T0);
     float3 B_rot = SafeNormalize(B0 * c - T0 * s, B0);
 
+    // Procedural nylon micro-weave normal + diffuse-derived micro-bump (improves flat/low-res textures)
+    float weaveStr   = saturate(OilReserved.y);
+    float weaveScale = clamp(OilReserved.z, 40.0, 600.0);
+    float albedoLuma = saturate(dot(diffuse.rgb, float3(0.2126, 0.7152, 0.0722)));
+    float weaveRoughMod = 1.0;
+    if (weaveStr > 0.001) {
+        float2 uvW = input.TexCoord0 * weaveScale;
+        float2 fw  = fwidth(uvW);
+        float  aaFade = smoothstep(0.65, 0.12, max(fw.x, fw.y));
+
+        // Anisotropic knit micro-weave derivatives (orthogonal warp/weft)
+        float2 phase = uvW * float2(6.2831853, 9.4247780);
+        float  wT = cos(phase.x) * sin(phase.y);
+        float  wB = sin(phase.x) * cos(phase.y);
+        float  weavePattern = sin(phase.x) * sin(phase.y);
+
+        // Diffuse-derived micro-bump for lace/seams when normal map is flat
+        float  dLx = ddx_coarse(albedoLuma);
+        float  dLy = ddy_coarse(albedoLuma);
+        float2 diffBump = clamp(float2(dLx, dLy) * 6.0, -0.35, 0.35);
+
+        float bumpAmp = weaveStr * 0.22 * aaFade;
+        float3 microPerturb = T_rot * (wT * bumpAmp + diffBump.x * weaveStr * 0.18)
+                            + B_rot * (wB * bumpAmp + diffBump.y * weaveStr * 0.18);
+        N = SafeNormalize(N + microPerturb, N);
+        weaveRoughMod = 1.0 + weavePattern * weaveStr * aaFade * 0.10;
+    }
+
     float3 dNdx = ddx_coarse(N);
     float3 dNdy = ddy_coarse(N);
     float vx = dot(dNdx, T_rot);
@@ -267,6 +295,7 @@ float4 main(PS_INPUT input) : SV_Target0
 
     // Precompute light-invariant specular parameters once per pixel
     SpecParams sp = BuildSpecParams(specAAVar, diffuse.a);
+    sp.aFineXY = clamp(sp.aFineXY * weaveRoughMod, 0.02, 1.0);
 
     // 1. Native Directional Light (sun/moon) with real Skyrim shadow mask
     float3 dirL = SafeNormalize(DirLightDirection, float3(0.0, 0.0, 1.0));
@@ -324,15 +353,25 @@ float4 main(PS_INPUT input) : SV_Target0
     float beerDark   = saturate(1.0 - exp(-sigma * optPath)) * saturate(OilOpacityControl.x);
 
     float blackDye   = saturate(OilFinish.z) * 0.78;
-    // Slight base contrast darkening suppresses flat vanilla specular so the sharp oil band pops
-    float glossContrast = saturate(max(OilOptics.w, 0.0) * 0.14);
+    // Albedo-adaptive base contrast: gives light/white stockings enough contrast so the oil band pops
+    float glossContrast = saturate(max(OilOptics.w, 0.0) * lerp(0.14, 0.26, albedoLuma));
 
     // BaseGain (< 1 darkens via alpha, > 1 lifts albedo softly under scene lighting)
     float baseGain   = clamp(OilSurface.z, 0.05, 2.0);
     float baseDark   = saturate(1.0 - baseGain);
+    float3 sceneLight = ambientCol * ambShadow + DirLightColor * dirShadow * 0.45;
     float3 baseLift  = (baseGain > 1.0)
-        ? (diffuse.rgb * (baseGain - 1.0) * (ambientCol * ambShadow + DirLightColor * dirShadow * 0.35) * 0.5)
+        ? (diffuse.rgb * (baseGain - 1.0) * sceneLight * 0.5)
         : 0.0.xxx;
+
+    // Tint-preserving Beer-Lambert edge thickening: white/colored stockings thicken toward their own fiber color instead of muddy gray/black
+    float tintPreserve = saturate(OilReserved.w);
+    float3 fiberTint   = lerp(diffuse.rgb, diffuse.rgb * 0.15, saturate(OilFinish.z));
+    float3 edgeTintAdd = fiberTint * sceneLight * (beerDark * tintPreserve * 0.85);
+
+    // Soft-knee highlight compression prevents white/light stockings from clipping to flat white
+    float knee = lerp(0.16, 0.52, albedoLuma);
+    oilSpec = oilSpec / (1.0 + oilSpec * knee);
 
     // Approximate emission suppression in single overlay pass using cb2 EmitColor luminance
     float emitLuma   = dot(max(EmitColor, 0.0.xxx), float3(0.2126, 0.7152, 0.0722));
@@ -343,7 +382,7 @@ float4 main(PS_INPUT input) : SV_Target0
     // Preserve crisp nylon/latex specular on sheer stockings while respecting lace alpha cutouts
     float mask       = saturate(pow(saturate(diffuse.a), max(OilSurface.w, 0.25)));
     float specMask   = smoothstep(0.02, 0.15, diffuse.a) * lerp(1.0, mask, saturate(OilFabric.y));
-    float3 finalAdd  = oilSpec * specMask + baseLift * mask;
+    float3 finalAdd  = oilSpec * specMask + (baseLift + edgeTintAdd) * mask;
     float  finalDark = darken * mask;
 
     return float4(finalAdd, finalDark);
