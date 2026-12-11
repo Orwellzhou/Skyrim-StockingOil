@@ -75,9 +75,46 @@ float EvalAnisoGGX(float NdotH, float TdotH, float BdotH, float NdotV, float Tdo
     return D * V;
 }
 
+struct SpecParams
+{
+    float2 aBroadXY;
+    float2 aFineXY;
+    float  F0;
+    float  broadCoeff;
+    float  fineCoeff;
+    float  specScale;
+};
+
+SpecParams BuildSpecParams(float2 specAAVar, float rawAlpha)
+{
+    SpecParams sp;
+    float rFine  = clamp(OilLobes.y, 0.055, 1.0);
+    float rBroad = clamp(OilLobes.z, 0.055, 1.0);
+    float aniso  = clamp(OilLobes.w, -0.98, 0.98);
+
+    float aBroad = rBroad * rBroad;
+    sp.aBroadXY  = min(sqrt(aBroad * aBroad + specAAVar), 1.0);
+
+    float aFine     = rFine * rFine;
+    float2 aFineRaw = max(aFine * float2(1.0 + aniso, 1.0 - aniso), 0.02);
+    sp.aFineXY      = min(sqrt(aFineRaw * aFineRaw + specAAVar), 1.0);
+
+    sp.F0 = saturate(OilOptics.x);
+
+    float fineWeight = saturate(OilLobes.x);
+    sp.broadCoeff    = (1.0 - fineWeight) * max(OilFinish.y, 0.0);
+    sp.fineCoeff     = fineWeight * max(OilFinish.x, 0.0);
+
+    float aPow      = max(OilFabric.x, 0.05);
+    float aInfl     = saturate(OilFabric.y);
+    float alphaMask = lerp(1.0, pow(saturate(rawAlpha), aPow), aInfl);
+    sp.specScale    = max(OilOptics.w, 0.0) * alphaMask * 1.8;
+    return sp;
+}
+
 float3 EvaluateDirectSpecular(
-    float3 N, float3 T_rot, float3 B_rot, float2 specAAVar,
-    float3 V, float3 L, float3 lightColor, float rawAlpha)
+    float3 N, float3 T_rot, float3 B_rot, SpecParams sp,
+    float3 V, float3 L, float3 lightColor)
 {
     float NdotV = dot(N, V);
     float NdotL = dot(N, L);
@@ -95,37 +132,16 @@ float3 EvaluateDirectSpecular(
     float TdotL = dot(T_rot, L);
     float BdotL = dot(B_rot, L);
 
-    float rFine  = clamp(OilLobes.y, 0.055, 1.0);
-    float rBroad = clamp(OilLobes.z, 0.055, 1.0);
-    float aniso  = clamp(OilLobes.w, -0.98, 0.98);
-
-    float aBroad = rBroad * rBroad;
-    float2 aBroadXY = min(sqrt(aBroad * aBroad + specAAVar), 1.0);
-
-    float aFine = rFine * rFine;
-    float2 aFineRaw = max(aFine * float2(1.0 + aniso, 1.0 - aniso), 0.02);
-    float2 aFineXY = min(sqrt(aFineRaw * aFineRaw + specAAVar), 1.0);
-
-    float broadDV = EvalAnisoGGX(NdotH, TdotH, BdotH, NdotV, TdotV, BdotV, NdotL, TdotL, BdotL, aBroadXY);
-    float fineDV  = EvalAnisoGGX(NdotH, TdotH, BdotH, NdotV, TdotV, BdotV, NdotL, TdotL, BdotL, aFineXY);
+    float broadDV = EvalAnisoGGX(NdotH, TdotH, BdotH, NdotV, TdotV, BdotV, NdotL, TdotL, BdotL, sp.aBroadXY);
+    float fineDV  = EvalAnisoGGX(NdotH, TdotH, BdotH, NdotV, TdotV, BdotV, NdotL, TdotL, BdotL, sp.aFineXY);
 
     float VdotH = saturate(dot(V, H));
     float om = 1.0 - VdotH;
     float om2 = om * om;
-    float F0 = saturate(OilOptics.x);
-    float F = F0 + (1.0 - F0) * (om2 * om2 * om);
+    float F = sp.F0 + (1.0 - sp.F0) * (om2 * om2 * om);
 
-    float fineWeight = saturate(OilLobes.x);
-    float broadGain  = max(OilFinish.y, 0.0);
-    float fineGain   = max(OilFinish.x, 0.0);
-    float specGain   = max(OilOptics.w, 0.0);
-
-    float aPow  = max(OilFabric.x, 0.05);
-    float aInfl = saturate(OilFabric.y);
-    float alphaMask = lerp(1.0, pow(saturate(rawAlpha), aPow), aInfl);
-
-    float lobeSum = broadDV * (1.0 - fineWeight) * broadGain + fineDV * fineWeight * fineGain;
-    float specScalar = lobeSum * F * NdotL * specGain * alphaMask * 1.8;
+    float lobeSum = broadDV * sp.broadCoeff + fineDV * sp.fineCoeff;
+    float specScalar = lobeSum * F * NdotL * sp.specScale;
 
     return max(lightColor, 0.0.xxx) * specScalar;
 }
@@ -247,9 +263,12 @@ float4 main(PS_INPUT input) : SV_Target0
     }
     float dirShadow = saturate(shadowMask.x);
 
+    // Precompute light-invariant specular parameters once per pixel
+    SpecParams sp = BuildSpecParams(specAAVar, diffuse.a);
+
     // 1. Native Directional Light (sun/moon) with real Skyrim shadow mask
     float3 dirL = SafeNormalize(DirLightDirection, float3(0.0, 0.0, 1.0));
-    float3 oilSpec = EvaluateDirectSpecular(N, T_rot, B_rot, specAAVar, V, dirL, DirLightColor * dirShadow, diffuse.a);
+    float3 oilSpec = EvaluateDirectSpecular(N, T_rot, B_rot, sp, V, dirL, DirLightColor * dirShadow);
 
     // 2. Native Skyrim point lights (up to 7 torches/candles/interior lights) with native point shadows
     int numLights       = min(int(NumLightNumShadowLight.x + 0.5), 7);
@@ -267,7 +286,7 @@ float4 main(PS_INPUT input) : SV_Target0
                 ptShadow = saturate(shadowMask[sel]);
             }
             float3 pL = toLight * rsqrt(max(distSq, 1e-6));
-            oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, specAAVar, V, pL, PointLightColor[i].rgb * (atten * ptShadow), diffuse.a);
+            oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, sp, V, pL, PointLightColor[i].rgb * (atten * ptShadow));
         }
     }
 
@@ -284,8 +303,8 @@ float4 main(PS_INPUT input) : SV_Target0
     float3 keyL     = SafeNormalize(V * 0.78 + camUp * 0.52 + camRight * 0.34, V);
     float3 rimL     = SafeNormalize(V * 0.35 + camUp * 0.30 - camRight * 0.88, V);
 
-    oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, specAAVar, V, keyL, studioCol * 0.85, diffuse.a);
-    oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, specAAVar, V, rimL, studioCol * 0.45, diffuse.a);
+    oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, sp, V, keyL, studioCol * 0.85);
+    oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, sp, V, rimL, studioCol * 0.45);
     oilSpec += EvaluateAmbientSheen(N, T_rot, B_rot, V, ambientCol * ambShadow, diffuse.a) * 0.45;
 
     // 4. Grazing-angle dark-edge contour + black dye + glossy contrast darkening (applied via SrcAlpha = darken!)

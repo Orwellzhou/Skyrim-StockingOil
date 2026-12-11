@@ -1,5 +1,8 @@
+#include <RE/Skyrim.h>
+#include <REL/Relocation.h>
+#include <SKSE/SKSE.h>
+
 #include "hooks.h"
-#include "skse_minimal.h"
 #include "config_store.h"
 #include "ui_menu.h"
 #include "smf_bridge.h"
@@ -15,6 +18,7 @@
 #include "oil_ps_dxbc.h"
 #include <cstring>
 #include <atomic>
+#include <unordered_map>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -22,25 +26,15 @@ namespace Hooks
 {
     using FnPresent       = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT);
     using FnResizeBuffers = HRESULT(__stdcall*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
-    using FnSetupGeometry = void(__fastcall*)(void* a_shader, void* a_pass, uint32_t a_flags);
+    using FnSetupGeometry = void(__fastcall*)(RE::BSLightingShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags);
     using FnDrawIndexed   = void(__stdcall*)(ID3D11DeviceContext*, UINT, UINT, INT);
-    using FnGetBiped2     = void* const*(__fastcall*)(const void* refr);
-    using FnD3D11CreateDevice = HRESULT(__stdcall*)(
-        IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
-        ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
-    using FnD3D11CreateDeviceAndSwapChain = HRESULT(__stdcall*)(
-        IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
-        const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 
     static FnPresent       oPresent       = nullptr;
     static FnResizeBuffers oResizeBuffers = nullptr;
-    static FnSetupGeometry oSetupGeometry = nullptr;
+    static REL::Relocation<FnSetupGeometry> oSetupGeometry;
     static FnDrawIndexed   oDrawIndexed   = nullptr;
-    static FnD3D11CreateDevice             oD3D11CreateDevice             = nullptr;
-    static FnD3D11CreateDeviceAndSwapChain oD3D11CreateDeviceAndSwapChain = nullptr;
-    static void**          g_playerPtr    = nullptr;
+
     static bool            g_loggedBipedOnce = false;
-    static bool            g_inDummyCreate   = false;
     static void*           g_hookedDrawIndexedAddr = nullptr;
 
     static ID3D11Device*             g_device          = nullptr;
@@ -58,8 +52,9 @@ namespace Hooks
 
     static ID3D11Buffer*             g_cbDisabled = nullptr;
     static ID3D11Buffer*             g_cbActive   = nullptr;
-    static OilCBuffer                g_lastUploadedCB{};
-    static bool                      g_hasUploadedCB = false;
+
+    static thread_local OilCBuffer   g_lastUploadedCB{};
+    static thread_local bool         g_hasUploadedCB = false;
 
     struct PendingDraw
     {
@@ -72,6 +67,44 @@ namespace Hooks
     static thread_local PendingDraw  g_pendingDraw{};
     static std::atomic<int>          g_overlayDrawLogs{0};
 
+    // RTV validation cache (invalidated on ResizeBuffers)
+    static std::atomic<uint64_t>     g_rtvCacheEpoch{1};
+    struct RtvCacheEntry
+    {
+        ID3D11RenderTargetView* rtv = nullptr;
+        bool                    valid = false;
+    };
+    static thread_local uint64_t      g_tlRtvEpoch = 0;
+    static thread_local RtvCacheEntry g_tlRtvCache[4]{};
+    static thread_local uint32_t      g_tlRtvNextSlot = 0;
+
+    // Geometry match cache for closed-UI gameplay hot path
+    struct GeoCacheKey
+    {
+        const void* geom;
+        const void* prop;
+        bool operator==(const GeoCacheKey& o) const { return geom == o.geom && prop == o.prop; }
+    };
+    struct GeoCacheKeyHash
+    {
+        size_t operator()(const GeoCacheKey& k) const noexcept
+        {
+            uintptr_t a = reinterpret_cast<uintptr_t>(k.geom);
+            uintptr_t b = reinterpret_cast<uintptr_t>(k.prop);
+            return std::hash<uintptr_t>{}(a ^ (b * 0x9E3779B97F4A7C15ULL));
+        }
+    };
+    struct GeoCacheValue
+    {
+        bool      matched            = false;
+        bool      isModelSpaceNormal = false;
+        OilPreset preset;
+    };
+    static thread_local std::unordered_map<GeoCacheKey, GeoCacheValue, GeoCacheKeyHash> g_tlGeoCache;
+    static thread_local uint64_t g_tlGeoCacheFrame = 0;
+    static thread_local size_t   g_tlGeoCacheRuleCount = 0;
+    static thread_local bool     g_tlGeoCachePlayerOnly = false;
+
     static std::atomic<bool>       g_d3dReady{false};
     static std::atomic<bool>       g_fallbackImguiReady{false};
     static ULONGLONG               g_startTick = 0;
@@ -79,6 +112,7 @@ namespace Hooks
     static bool                    g_prevReloadDown = false;
     static bool                    g_prevEscDown    = false;
     static std::atomic<int>        g_loggedGeoCount{0};
+    static std::atomic<ULONGLONG>  g_lastGeoPollTick{0};
 
     // Pure-C POD struct for SEH-safe extraction from Skyrim engine pointers
     struct RawGeoInfo
@@ -100,53 +134,68 @@ namespace Hooks
         char  armorName[256];
     };
 
-    static bool IsReadablePtr(const void* p);
+    static bool IsReadablePtr(const void* p)
+    {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        return v > 0x10000ULL && v < 0x00007FFFFFFFFFFFULL;
+    }
 
-    static int SafeScanPlayerBiped(RawBipedEntry* outEntries, int maxEntries)
+    static void SafeCopyStr(char* dst, size_t dstSize, const char* src)
+    {
+        if (!dst || dstSize == 0) return;
+        dst[0] = '\0';
+        if (!IsReadablePtr(src)) return;
+        size_t i = 0;
+        for (; i + 1 < dstSize; ++i) {
+            char c = src[i];
+            if (c == '\0') break;
+            if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7E) {
+                if (static_cast<unsigned char>(c) < 0x80) break;
+            }
+            dst[i] = c;
+        }
+        dst[i] = '\0';
+    }
+
+    static int SafeScanBipedRaw(RE::BipedAnim* biped, RawBipedEntry* outEntries, int maxEntries)
     {
         int count = 0;
         __try {
-            if (!g_playerPtr || !IsReadablePtr(g_playerPtr)) return 0;
-            void* player = *g_playerPtr;
-            if (!IsReadablePtr(player)) return 0;
-
-            void** vtbl = *reinterpret_cast<void***>(player);
-            if (!IsReadablePtr(vtbl)) return 0;
-            auto fnGetBiped2 = reinterpret_cast<FnGetBiped2>(vtbl[Skyrim1597::IDX_TESObjectREFR_GetBiped2]);
-            if (!IsReadablePtr(reinterpret_cast<const void*>(fnGetBiped2))) return 0;
-
-            void* const* bipedRef = fnGetBiped2(player);
-            if (!IsReadablePtr(bipedRef)) return 0;
-            void* biped = *bipedRef;
             if (!IsReadablePtr(biped)) return 0;
 
-            uintptr_t baseArr = reinterpret_cast<uintptr_t>(biped) + Skyrim1597::OFF_BipedAnim_Objects;
-            for (size_t i = 0; i < Skyrim1597::COUNT_BIPED_OBJECTS && count < maxEntries; ++i) {
-                uintptr_t entry = baseArr + i * Skyrim1597::SIZE_BIPOBJECT;
-                void* item      = *reinterpret_cast<void**>(entry + Skyrim1597::OFF_BIPOBJECT_Item);
-                void* partClone = *reinterpret_cast<void**>(entry + Skyrim1597::OFF_BIPOBJECT_PartClone);
+            for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kTotal && count < maxEntries; ++i) {
+                auto& obj = biped->objects[i];
+                auto* item = obj.item;
+                auto* partClone = obj.partClone.get();
                 if (!IsReadablePtr(item) || !IsReadablePtr(partClone)) continue;
 
-                uint8_t formType = *reinterpret_cast<uint8_t*>(
-                    reinterpret_cast<uintptr_t>(item) + Skyrim1597::OFF_TESForm_FormType);
-                if (formType != Skyrim1597::FORMTYPE_Armor) continue;
+                if (item->GetFormType() != RE::FormType::Armor) continue;
+                auto* armor = item->As<RE::TESObjectARMO>();
+                if (!IsReadablePtr(armor)) continue;
 
-                const char* fullName = *reinterpret_cast<const char**>(
-                    reinterpret_cast<uintptr_t>(item) + Skyrim1597::OFF_TESObjectARMO_FullName);
+                const char* fullName = armor->GetFullName();
                 if (!IsReadablePtr(fullName) || fullName[0] == '\0') continue;
 
                 outEntries[count].partClone = partClone;
-                size_t k = 0;
-                for (; k + 1 < sizeof(outEntries[count].armorName) && fullName[k] != '\0'; ++k) {
-                    outEntries[count].armorName[k] = fullName[k];
+                SafeCopyStr(outEntries[count].armorName, sizeof(outEntries[count].armorName), fullName);
+                if (outEntries[count].armorName[0] != '\0') {
+                    ++count;
                 }
-                outEntries[count].armorName[k] = '\0';
-                ++count;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return count;
         }
         return count;
+    }
+
+    static int SafeScanPlayerBiped(RawBipedEntry* outEntries, int maxEntries)
+    {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!IsReadablePtr(player)) return 0;
+
+        auto biped = player->GetBiped2();
+        if (!biped) return 0;
+        return SafeScanBipedRaw(biped.get(), outEntries, maxEntries);
     }
 
     static void RefreshPlayerBipedAndPrune()
@@ -186,48 +235,23 @@ namespace Hooks
         }
     }
 
-    static bool IsReadablePtr(const void* p)
-    {
-        uintptr_t v = reinterpret_cast<uintptr_t>(p);
-        return v > 0x10000ULL && v < 0x00007FFFFFFFFFFFULL;
-    }
-
-    static void SafeCopyStr(char* dst, size_t dstSize, const char* src)
-    {
-        if (!dst || dstSize == 0) return;
-        dst[0] = '\0';
-        if (!IsReadablePtr(src)) return;
-        size_t i = 0;
-        for (; i + 1 < dstSize; ++i) {
-            char c = src[i];
-            if (c == '\0') break;
-            if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7E) {
-                if (static_cast<unsigned char>(c) < 0x80) break;
-            }
-            dst[i] = c;
-        }
-        dst[i] = '\0';
-    }
-
-    static void SafeExtractDiffuse(void* prop, RawGeoInfo* out)
+    static void SafeExtractDiffuse(RE::BSShaderProperty* prop, RawGeoInfo* out)
     {
         __try {
             if (!IsReadablePtr(prop)) return;
-            uint64_t flags = *reinterpret_cast<uint64_t*>(
-                reinterpret_cast<uintptr_t>(prop) + Skyrim1597::OFF_BSShaderProperty_Flags);
-            out->isSkinned          = (flags & Skyrim1597::FLAG_Skinned) != 0;
-            out->isBodyOrHair       = (flags & Skyrim1597::FLAG_BodyFaceHairMask) != 0;
-            out->isModelSpaceNormal = (flags & (1ULL << 12)) != 0;
+            using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+            out->isSkinned = prop->flags.any(Flag::kSkinned);
+            out->isModelSpaceNormal = prop->flags.any(Flag::kModelSpaceNormals);
+            out->isBodyOrHair = prop->flags.any(
+                Flag::kFace, Flag::kModelSpaceNormals, Flag::kHairTint, Flag::kFaceGenRGBTint) ||
+                ((prop->flags.underlying() & (1ULL << 17)) != 0);
 
-            void* mat = *reinterpret_cast<void**>(
-                reinterpret_cast<uintptr_t>(prop) + Skyrim1597::OFF_BSShaderProperty_Material);
+            auto* mat = prop->material;
             if (IsReadablePtr(mat)) {
-                void* diffTex = *reinterpret_cast<void**>(
-                    reinterpret_cast<uintptr_t>(mat) + Skyrim1597::OFF_BSLightingMat_DiffuseTex);
+                auto* lightingMat = static_cast<RE::BSLightingShaderMaterialBase*>(mat);
+                auto* diffTex = lightingMat->diffuseTexture.get();
                 if (IsReadablePtr(diffTex)) {
-                    const char* tname = *reinterpret_cast<const char**>(
-                        reinterpret_cast<uintptr_t>(diffTex) + Skyrim1597::OFF_NiTexture_Name);
-                    SafeCopyStr(out->diffusePath, sizeof(out->diffusePath), tname);
+                    SafeCopyStr(out->diffusePath, sizeof(out->diffusePath), diffTex->name.c_str());
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -235,52 +259,47 @@ namespace Hooks
         }
     }
 
-    static void SafeExtractOwnerAndArmor(void* geom, RawGeoInfo* out)
+    static void SafeExtractOwnerAndArmor(RE::BSGeometry* geom, RawGeoInfo* out)
     {
         out->ancestorCount = 0;
         __try {
-            void* player = (g_playerPtr && IsReadablePtr(g_playerPtr)) ? *g_playerPtr : nullptr;
-            void* cur = geom;
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            RE::NiAVObject* cur = geom;
             for (int depth = 0; depth < 6 && IsReadablePtr(cur); ++depth) {
                 out->ancestors[out->ancestorCount++] = cur;
                 if (!out->isPlayer && player != nullptr) {
-                    void* userData = *reinterpret_cast<void**>(
-                        reinterpret_cast<uintptr_t>(cur) + Skyrim1597::OFF_NiAVObject_UserData);
-                    if (userData == player) {
+                    if (cur->GetUserData() == player) {
                         out->isPlayer = true;
                     }
                 }
-                cur = *reinterpret_cast<void**>(
-                    reinterpret_cast<uintptr_t>(cur) + Skyrim1597::OFF_NiAVObject_Parent);
+                cur = cur->parent;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             // Keep whatever was already extracted
         }
     }
 
-    static void SafeExtractGeometryInfo(void* a_pass, RawGeoInfo* out)
+    static void SafeExtractGeometryInfo(RE::BSRenderPass* a_pass, RawGeoInfo* out)
     {
         out->shapeName[0]   = '\0';
         out->diffusePath[0] = '\0';
         out->ancestorCount  = 0;
         out->isSkinned      = false;
         out->isBodyOrHair   = false;
+        out->isModelSpaceNormal = false;
         out->isPlayer       = false;
         out->valid          = false;
 
-        void* geom = nullptr;
-        void* prop = nullptr;
+        RE::BSGeometry* geom = nullptr;
+        RE::BSShaderProperty* prop = nullptr;
         __try {
             if (!IsReadablePtr(a_pass)) return;
 
-            uintptr_t passAddr = reinterpret_cast<uintptr_t>(a_pass);
-            geom = *reinterpret_cast<void**>(passAddr + Skyrim1597::OFF_BSRenderPass_Geometry);
-            prop = *reinterpret_cast<void**>(passAddr + Skyrim1597::OFF_BSRenderPass_ShaderProperty);
+            geom = a_pass->geometry;
+            prop = a_pass->shaderProperty;
 
             if (IsReadablePtr(geom)) {
-                const char* sname = *reinterpret_cast<const char**>(
-                    reinterpret_cast<uintptr_t>(geom) + Skyrim1597::OFF_NiObjectNET_Name);
-                SafeCopyStr(out->shapeName, sizeof(out->shapeName), sname);
+                SafeCopyStr(out->shapeName, sizeof(out->shapeName), geom->name.c_str());
                 out->valid = (out->shapeName[0] != '\0');
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -383,7 +402,7 @@ namespace Hooks
         return CallWindowProcA(g_origWndProc, hWnd, uMsg, wParam, lParam);
     }
 
-    static bool IsMainColorRTV(ID3D11RenderTargetView* rtv)
+    static bool IsMainColorRTVUncached(ID3D11RenderTargetView* rtv)
     {
         if (!rtv) return false;
         ID3D11Resource* res = nullptr;
@@ -414,6 +433,24 @@ namespace Hooks
             tex->Release();
         }
         res->Release();
+        return ok;
+    }
+
+    static bool IsMainColorRTV(ID3D11RenderTargetView* rtv)
+    {
+        if (!rtv) return false;
+        uint64_t epoch = g_rtvCacheEpoch.load(std::memory_order_acquire);
+        if (g_tlRtvEpoch != epoch) {
+            g_tlRtvEpoch = epoch;
+            for (auto& e : g_tlRtvCache) e.rtv = nullptr;
+            g_tlRtvNextSlot = 0;
+        }
+        for (const auto& e : g_tlRtvCache) {
+            if (e.rtv == rtv) return e.valid;
+        }
+        bool ok = IsMainColorRTVUncached(rtv);
+        g_tlRtvCache[g_tlRtvNextSlot & 3] = { rtv, ok };
+        g_tlRtvNextSlot++;
         return ok;
     }
 
@@ -473,7 +510,8 @@ namespace Hooks
             }
         }
 
-        float timeSec = static_cast<float>(GetTickCount64() - g_startTick) * 0.001f;
+        // Only animate timeSec when hover-highlighted so static presets hit the memcmp CBuffer cache
+        float timeSec = d.highlighted ? static_cast<float>(GetTickCount64() - g_startTick) * 0.001f : 0.0f;
         OilCBuffer cb = PackOilCBuffer(d.preset, d.matched, d.highlighted ? 1.0f : 0.0f, timeSec);
         cb.reserved[0] = d.isModelSpaceNormal ? 1.0f : 0.0f;
 
@@ -499,7 +537,7 @@ namespace Hooks
 
         int lcnt = g_overlayDrawLogs.load(std::memory_order_relaxed);
         if (lcnt < 3 && g_overlayDrawLogs.compare_exchange_strong(lcnt, lcnt + 1)) {
-            ConfigStore::Get().Log("[Standalone] Rendered overlay pass #%d (IndexCount=%u, matched=%d, highlight=%d, msn=%d)",
+            ConfigStore::Get().Log("[CommonLibSSE-NG] Rendered overlay pass #%d (IndexCount=%u, matched=%d, highlight=%d, msn=%d)",
                 lcnt + 1, IndexCount, d.matched ? 1 : 0, d.highlighted ? 1 : 0, d.isModelSpaceNormal ? 1 : 0);
         }
 
@@ -574,7 +612,7 @@ namespace Hooks
         if (MH_CreateHook(pDrawIndexed, reinterpret_cast<void*>(&hkDrawIndexed), reinterpret_cast<void**>(&oDrawIndexed)) == MH_OK &&
             MH_EnableHook(pDrawIndexed) == MH_OK) {
             g_hookedDrawIndexedAddr = pDrawIndexed;
-            ConfigStore::Get().Log("[Standalone] Hooked ID3D11DeviceContext::DrawIndexed at %p!", pDrawIndexed);
+            ConfigStore::Get().Log("[CommonLibSSE-NG] Hooked ID3D11DeviceContext::DrawIndexed at %p!", pDrawIndexed);
         }
     }
 
@@ -606,57 +644,28 @@ namespace Hooks
             source, g_device, g_context, g_overlayPS, g_overlayBlend);
     }
 
-    static void SafeBindFromGameRenderer(uintptr_t base)
+    static void SafeBindFromGameRenderer()
     {
-        if (SkyrimRuntime::RVA_Renderer_Singleton == 0) return;
         ID3D11Device*        realDev = nullptr;
         ID3D11DeviceContext* realCtx = nullptr;
         __try {
-            uintptr_t rendererAddr = base + SkyrimRuntime::RVA_Renderer_Singleton;
-            void* devPtr = *reinterpret_cast<void**>(rendererAddr + SkyrimRuntime::OFF_Renderer_Device);
-            void* ctxPtr = *reinterpret_cast<void**>(rendererAddr + SkyrimRuntime::OFF_Renderer_Context);
-            if (IsReadablePtr(devPtr) && IsReadablePtr(ctxPtr)) {
-                realDev = reinterpret_cast<ID3D11Device*>(devPtr);
-                realCtx = reinterpret_cast<ID3D11DeviceContext*>(ctxPtr);
+            auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+            if (IsReadablePtr(renderer)) {
+                auto& data = renderer->GetRuntimeData();
+                auto* devPtr = reinterpret_cast<ID3D11Device*>(data.forwarder);
+                auto* ctxPtr = reinterpret_cast<ID3D11DeviceContext*>(data.context);
+                if (IsReadablePtr(devPtr) && IsReadablePtr(ctxPtr)) {
+                    realDev = devPtr;
+                    realCtx = ctxPtr;
+                }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             realDev = nullptr;
             realCtx = nullptr;
         }
         if (realDev && realCtx) {
-            CaptureRealD3D11Device(realDev, realCtx, "BSGraphics::Renderer", true);
+            CaptureRealD3D11Device(realDev, realCtx, "RE::BSGraphics::Renderer", true);
         }
-    }
-
-    static HRESULT __stdcall hkD3D11CreateDevice(
-        IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
-        const D3D_FEATURE_LEVEL* pFeatureLevels, UINT FeatureLevels, UINT SDKVersion,
-        ID3D11Device** ppDevice, D3D_FEATURE_LEVEL* pFeatureLevel, ID3D11DeviceContext** ppImmediateContext)
-    {
-        HRESULT hr = oD3D11CreateDevice(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
-            ppDevice, pFeatureLevel, ppImmediateContext);
-        if (!g_inDummyCreate && SUCCEEDED(hr) && ppDevice && *ppDevice) {
-            CaptureRealD3D11Device(*ppDevice, ppImmediateContext ? *ppImmediateContext : nullptr, "D3D11CreateDevice");
-        }
-        return hr;
-    }
-
-    static HRESULT __stdcall hkD3D11CreateDeviceAndSwapChain(
-        IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
-        const D3D_FEATURE_LEVEL* pFeatureLevels, UINT FeatureLevels, UINT SDKVersion,
-        const DXGI_SWAP_CHAIN_DESC* pSwapChainDesc, IDXGISwapChain** ppSwapChain,
-        ID3D11Device** ppDevice, D3D_FEATURE_LEVEL* pFeatureLevel, ID3D11DeviceContext** ppImmediateContext)
-    {
-        HRESULT hr = oD3D11CreateDeviceAndSwapChain(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
-            pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-        if (!g_inDummyCreate && SUCCEEDED(hr) && ppDevice && *ppDevice) {
-            bool isTinyProbe = (pSwapChainDesc && pSwapChainDesc->BufferDesc.Width > 0 && pSwapChainDesc->BufferDesc.Width <= 256 &&
-                                pSwapChainDesc->BufferDesc.Height > 0 && pSwapChainDesc->BufferDesc.Height <= 256);
-            if (!isTinyProbe) {
-                CaptureRealD3D11Device(*ppDevice, ppImmediateContext ? *ppImmediateContext : nullptr, "D3D11CreateDeviceAndSwapChain", false);
-            }
-        }
-        return hr;
     }
 
     static void InitD3DResources(IDXGISwapChain* sc)
@@ -666,20 +675,18 @@ namespace Hooks
         g_swapChain = sc;
         if (g_startTick == 0) g_startTick = GetTickCount64();
 
-        // Always grab HWND first (works even on DX12 FrameGen swapchains so F10/PageDown hotkeys work!)
         DXGI_SWAP_CHAIN_DESC sd{};
         if (SUCCEEDED(sc->GetDesc(&sd)) && sd.OutputWindow) {
             g_hwnd = sd.OutputWindow;
         }
 
-        // If D3D11CreateDevice hook didn't already capture the device, try SwapChain::GetDevice(ID3D11Device)
         if (!g_device) {
             ID3D11Device* scDev = nullptr;
             if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&scDev))) && scDev) {
                 CaptureRealD3D11Device(scDev, nullptr, "SwapChain::GetDevice");
                 scDev->Release();
             } else {
-                ConfigStore::Get().Log("Note: SwapChain is non-D3D11 (e.g. DX12 FrameGen); relying on D3D11CreateDevice hook (Device=%p, HWND=%p).", g_device, g_hwnd);
+                ConfigStore::Get().Log("Note: SwapChain is non-D3D11 (e.g. DX12 FrameGen); relying on BSGraphics::Renderer (Device=%p, HWND=%p).", g_device, g_hwnd);
             }
         }
 
@@ -692,7 +699,6 @@ namespace Hooks
 
         if (!g_device || !g_context) return;
 
-        // Fallback standalone ImGui only if SKSE Menu Framework is NOT installed
         CreateRenderTarget(sc);
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -717,8 +723,6 @@ namespace Hooks
         ConfigStore::Get().Log("D3D11 fallback standalone overlay initialized.");
     }
 
-    static ULONGLONG                 g_lastGeoPollTick = 0;
-
     static void PollSMFHotkeys()
     {
         if (!g_hwnd) {
@@ -726,7 +730,7 @@ namespace Hooks
         }
         if (!g_hwnd || GetForegroundWindow() != g_hwnd) return;
         if (SMFBridge::IsWaitingForKeyBind()) {
-            g_prevToggleDown = true; // prevent newly bound key from immediately firing
+            g_prevToggleDown = true;
             return;
         }
 
@@ -798,6 +802,7 @@ namespace Hooks
     static HRESULT __stdcall hkResizeBuffers(IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
     {
         ReleaseRenderTarget();
+        g_rtvCacheEpoch.fetch_add(1, std::memory_order_release);
         HRESULT hr = oResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
         if (SUCCEEDED(hr) && g_fallbackImguiReady.load()) {
             CreateRenderTarget(pSwapChain);
@@ -805,15 +810,15 @@ namespace Hooks
         return hr;
     }
 
-    static void __fastcall hkSetupGeometry(void* a_shader, void* a_pass, uint32_t a_flags)
+    static void __fastcall hkSetupGeometry(RE::BSLightingShader* a_shader, RE::BSRenderPass* a_pass, std::uint32_t a_flags)
     {
         g_pendingDraw.active = false;
         oSetupGeometry(a_shader, a_pass, a_flags);
 
         // Drive per-frame hotkey polling & biped scan even when Present hook is skipped (e.g. under ENB)
         ULONGLONG now = GetTickCount64();
-        if (now - g_lastGeoPollTick >= 16ULL) {
-            g_lastGeoPollTick = now;
+        ULONGLONG prevPoll = g_lastGeoPollTick.load(std::memory_order_relaxed);
+        if (now - prevPoll >= 16ULL && g_lastGeoPollTick.compare_exchange_strong(prevPoll, now)) {
             if (!oPresent) {
                 ConfigStore::Get().currentFrame++;
                 RefreshPlayerBipedAndPrune();
@@ -823,8 +828,45 @@ namespace Hooks
             }
         }
 
-        if (!g_context || !g_cbDisabled || !g_cbActive) {
+        if (!g_context || !g_cbDisabled || !g_cbActive || !a_pass) {
             return;
+        }
+
+        auto& store = ConfigStore::Get();
+        const bool uiActive = UIMenu::IsOpen() || SMFBridge::IsScannerActive();
+
+        // Fast early exit when effect is globally disabled and UI is closed
+        if (!uiActive && (!store.globalEnabled || store.previewCompareDisable)) {
+            return;
+        }
+
+        // Fast pointer-keyed cache during normal gameplay (UI closed)
+        if (!uiActive) {
+            if (store.currentFrame > g_tlGeoCacheFrame + 300 ||
+                g_tlGeoCache.size() > 2048 ||
+                g_tlGeoCacheRuleCount != store.rules.size() ||
+                g_tlGeoCachePlayerOnly != store.playerOnlyEffect) {
+                g_tlGeoCache.clear();
+                g_tlGeoCacheFrame = store.currentFrame;
+                g_tlGeoCacheRuleCount = store.rules.size();
+                g_tlGeoCachePlayerOnly = store.playerOnlyEffect;
+            }
+
+            GeoCacheKey ck{ a_pass->geometry, a_pass->shaderProperty };
+            auto cit = g_tlGeoCache.find(ck);
+            if (cit != g_tlGeoCache.end()) {
+                if (cit->second.matched) {
+                    g_pendingDraw.active             = true;
+                    g_pendingDraw.matched            = true;
+                    g_pendingDraw.highlighted        = false;
+                    g_pendingDraw.isModelSpaceNormal = cit->second.isModelSpaceNormal;
+                    g_pendingDraw.preset             = cit->second.preset;
+                }
+                return;
+            }
+        } else if (!g_tlGeoCache.empty()) {
+            // Invalidate cache while UI is open so live edits take effect immediately
+            g_tlGeoCache.clear();
         }
 
         RawGeoInfo info{};
@@ -836,11 +878,10 @@ namespace Hooks
 
         int cnt = g_loggedGeoCount.load(std::memory_order_relaxed);
         if (cnt < 8 && g_loggedGeoCount.compare_exchange_strong(cnt, cnt + 1)) {
-            ConfigStore::Get().Log("SetupGeometry sample #%d: shape='%s' skinned=%d diffuse='%s'",
+            store.Log("SetupGeometry sample #%d: shape='%s' skinned=%d diffuse='%s'",
                 cnt + 1, info.shapeName, info.isSkinned ? 1 : 0, info.diffusePath);
         }
 
-        auto& store = ConfigStore::Get();
         bool matched = false;
         bool highlighted = false;
         OilPreset presetCopy;
@@ -848,8 +889,7 @@ namespace Hooks
         {
             std::lock_guard<std::mutex> lock(store.Mutex());
 
-            // Always record visible parts while scanner is active; skinned parts never dropped by cap
-            if (UIMenu::IsOpen() || SMFBridge::IsScannerActive()) {
+            if (uiActive) {
                 std::string armorName;
                 if (!store.bipedPartToArmorName.empty()) {
                     for (int a = 0; a < info.ancestorCount; ++a) {
@@ -895,6 +935,11 @@ namespace Hooks
             }
         }
 
+        if (!uiActive) {
+            GeoCacheKey ck{ a_pass->geometry, a_pass->shaderProperty };
+            g_tlGeoCache.emplace(ck, GeoCacheValue{ matched, info.isModelSpaceNormal, presetCopy });
+        }
+
         if (matched || highlighted) {
             g_pendingDraw.active             = true;
             g_pendingDraw.matched            = matched;
@@ -915,14 +960,12 @@ namespace Hooks
         }
 
         // Detect ENB proxy d3d11.dll (lives in Skyrim game dir, not System32).
-        // Never hook ENB's packed d3d11.dll exports or ENB's wrapped SwapChain::Present!
-        // Instead, we bind cleanly via BSGraphics::Renderer in kMessage_DataLoaded.
         if (HMODULE hD3D11 = GetModuleHandleA("d3d11.dll")) {
             char modPath[MAX_PATH] = {};
             if (GetModuleFileNameA(hD3D11, modPath, MAX_PATH) > 0) {
                 std::string pLow = ConfigStore::ToLowerAscii(modPath);
                 if (pLow.find("\\windows\\") == std::string::npos) {
-                    ConfigStore::Get().Log("[Standalone] ENB / proxy d3d11.dll detected (%s): skipping Present hook for 100%% ENB stability!", modPath);
+                    ConfigStore::Get().Log("[CommonLibSSE-NG] ENB / proxy d3d11.dll detected (%s): skipping Present hook for ENB stability!", modPath);
                     return true;
                 }
             }
@@ -953,7 +996,6 @@ namespace Hooks
         ID3D11DeviceContext* dummyCtx = nullptr;
         D3D_FEATURE_LEVEL    fl{};
 
-        g_inDummyCreate = true;
         HRESULT hr = D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
             nullptr, 0, D3D11_SDK_VERSION,
@@ -965,7 +1007,6 @@ namespace Hooks
                 nullptr, 0, D3D11_SDK_VERSION,
                 &sd, &dummySC, &dummyDev, &fl, &dummyCtx);
         }
-        g_inDummyCreate = false;
 
         bool ok = false;
         if (SUCCEEDED(hr) && dummySC) {
@@ -997,28 +1038,13 @@ namespace Hooks
 
     bool InstallGameHooks()
     {
-        uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        if (!base) return false;
+        SafeBindFromGameRenderer();
 
-        g_playerPtr = reinterpret_cast<void**>(base + Skyrim1597::RVA_PlayerCharacter_Singleton);
-        SafeBindFromGameRenderer(base);
+        REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_BSLightingShader[0] };
+        oSetupGeometry = vtbl.write_vfunc(0x6, hkSetupGeometry);
 
-        void** vtbl = reinterpret_cast<void**>(base + Skyrim1597::RVA_BSLightingShader_Vtbl);
-        void** slot = &vtbl[Skyrim1597::IDX_BSLightingShader_SetupGeometry];
-
-        DWORD oldProt = 0;
-        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
-            ConfigStore::Get().Log("ERROR VirtualProtect on BSLightingShader vtable[6] (%p) failed.", slot);
-            return false;
-        }
-
-        oSetupGeometry = reinterpret_cast<FnSetupGeometry>(*slot);
-        *slot = reinterpret_cast<void*>(&hkSetupGeometry);
-
-        VirtualProtect(slot, sizeof(void*), oldProt, &oldProt);
-
-        ConfigStore::Get().Log("Hooked BSLightingShader::SetupGeometry vtable[6] at %p (prev=%p, new=%p).",
-            slot, reinterpret_cast<void*>(oSetupGeometry), reinterpret_cast<void*>(&hkSetupGeometry));
+        ConfigStore::Get().Log("Hooked RE::BSLightingShader::SetupGeometry vtable[6] via CommonLibSSE-NG (vtbl=%p, orig=%p).",
+            reinterpret_cast<void*>(vtbl.address()), reinterpret_cast<void*>(oSetupGeometry.address()));
         return true;
     }
 }
