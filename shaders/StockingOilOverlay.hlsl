@@ -88,8 +88,10 @@ struct SpecParams
 SpecParams BuildSpecParams(float2 specAAVar, float rawAlpha)
 {
     SpecParams sp;
-    float rFine  = clamp(OilLobes.y, 0.055, 1.0);
-    float rBroad = clamp(OilLobes.z, 0.055, 1.0);
+    // OilOptics.y (Smoothness, default 0.25) modulates effective roughness around baseline
+    float smoothFactor = clamp(1.0 - (OilOptics.y - 0.25) * 0.45, 0.45, 1.25);
+    float rFine  = clamp(OilLobes.y * smoothFactor, 0.055, 1.0);
+    float rBroad = clamp(OilLobes.z * smoothFactor, 0.055, 1.0);
     float aniso  = clamp(OilLobes.w, -0.98, 0.98);
 
     float aBroad = rBroad * rBroad;
@@ -307,21 +309,41 @@ float4 main(PS_INPUT input) : SV_Target0
     oilSpec += EvaluateDirectSpecular(N, T_rot, B_rot, sp, V, rimL, studioCol * 0.45);
     oilSpec += EvaluateAmbientSheen(N, T_rot, B_rot, V, ambientCol * ambShadow, diffuse.a) * 0.45;
 
-    // 4. Grazing-angle dark-edge contour + black dye + glossy contrast darkening (applied via SrcAlpha = darken!)
-    float ndv      = saturate(abs(dot(geoN, V)));
-    float edgeStr  = saturate(OilAngleOpacity.x) * saturate(OilOpacityControl.x);
-    float edgePow  = clamp(OilAngleOpacity.y, 0.25, 8.0);
-    float rim      = pow(1.0 - ndv, edgePow);
-    float rimDark  = saturate(rim * edgeStr * (0.72 + 0.35 * saturate(OilOpacityControl.y)));
-    float blackDye = saturate(OilFinish.z) * 0.78;
+    // 4. Beer-Lambert grazing-angle dark-edge contour + black dye + BaseGain + SuppressEmission
+    float ndv        = saturate(abs(dot(geoN, V)));
+    float edgeStr    = saturate(OilAngleOpacity.x) * saturate(OilOpacityControl.x);
+    float edgePow    = clamp(OilAngleOpacity.y, 0.25, 8.0);
+    float maxPath    = clamp(OilAngleOpacity.z, 1.0, 16.0);
+    float frontScale = saturate(OilAngleOpacity.w);
+    float baseOp     = saturate(OilOpacityControl.y);
+
+    float invNdv     = min(1.0 / max(ndv, 1e-3), maxPath);
+    float pathNorm   = saturate((invNdv - 1.0) / max(maxPath - 1.0, 1e-3));
+    float optPath    = frontScale + pow(pathNorm, edgePow) * (maxPath - 1.0) * edgeStr;
+    float sigma      = max(baseOp, 0.08) * 0.65;
+    float beerDark   = saturate(1.0 - exp(-sigma * optPath)) * saturate(OilOpacityControl.x);
+
+    float blackDye   = saturate(OilFinish.z) * 0.78;
     // Slight base contrast darkening suppresses flat vanilla specular so the sharp oil band pops
     float glossContrast = saturate(max(OilOptics.w, 0.0) * 0.14);
-    float darken   = saturate(1.0 - (1.0 - rimDark) * (1.0 - blackDye) * (1.0 - glossContrast));
+
+    // BaseGain (< 1 darkens via alpha, > 1 lifts albedo softly under scene lighting)
+    float baseGain   = clamp(OilSurface.z, 0.05, 2.0);
+    float baseDark   = saturate(1.0 - baseGain);
+    float3 baseLift  = (baseGain > 1.0)
+        ? (diffuse.rgb * (baseGain - 1.0) * (ambientCol * ambShadow + DirLightColor * dirShadow * 0.35) * 0.5)
+        : 0.0.xxx;
+
+    // Approximate emission suppression in single overlay pass using cb2 EmitColor luminance
+    float emitLuma   = dot(max(EmitColor, 0.0.xxx), float3(0.2126, 0.7152, 0.0722));
+    float emitDark   = (OilFabric.w >= 0.5) ? saturate(emitLuma * 0.65) : 0.0;
+
+    float darken     = saturate(1.0 - (1.0 - beerDark) * (1.0 - blackDye) * (1.0 - glossContrast) * (1.0 - baseDark) * (1.0 - emitDark));
 
     // Preserve crisp nylon/latex specular on sheer stockings while respecting lace alpha cutouts
-    float mask     = saturate(pow(saturate(diffuse.a), max(OilSurface.w, 0.25)));
-    float specMask = smoothstep(0.02, 0.15, diffuse.a) * lerp(1.0, mask, saturate(OilFabric.y));
-    float3 finalAdd = oilSpec * specMask;
+    float mask       = saturate(pow(saturate(diffuse.a), max(OilSurface.w, 0.25)));
+    float specMask   = smoothstep(0.02, 0.15, diffuse.a) * lerp(1.0, mask, saturate(OilFabric.y));
+    float3 finalAdd  = oilSpec * specMask + baseLift * mask;
     float  finalDark = darken * mask;
 
     return float4(finalAdd, finalDark);
